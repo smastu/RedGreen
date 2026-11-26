@@ -461,13 +461,39 @@ func axSize(_ e: AXUIElement) -> CGSize? {
     var s = CGSize.zero; AXValueGetValue(v, .cgSize, &s); return s
 }
 func setFrame(_ w: AXUIElement, _ r: CGRect, retries: Int = 4, done: ((CGRect) -> Void)? = nil) {
+    applyFrame(w, r)
+    settle(w, r, retries: retries, last: nil, done: done)
+}
+
+/// 位置と大きさを設定する。
+/// プレビュー等 AXEnhancedUserInterface が有効なアプリは、AXPosition/AXSize の連続設定が
+/// アニメーションと競合して途中で止まったり大きさが戻ったりするため、設定の間だけ一時的にオフにする
+private func applyFrame(_ w: AXUIElement, _ r: CGRect) {
+    var pid: pid_t = 0
+    let axApp: AXUIElement? = (AXUIElementGetPid(w, &pid) == .success && pid > 0) ? AXUIElementCreateApplication(pid) : nil
+    if let axApp { AXUIElementSetMessagingTimeout(axApp, 0.3) }
+    let wasEUI = axApp.map { (attr($0, "AXEnhancedUserInterface") as Bool?) == true } ?? false
+    if wasEUI, let axApp {
+        AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse)
+    }
     var p = r.origin, s = r.size
     let pv = AXValueCreate(.cgPoint, &p)!, sv = AXValueCreate(.cgSize, &s)!
-    // 位置 → 大きさ → 位置（画面の端で大きさが削られないように）
-    AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv)
-    AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv)
-    AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv)
-    settle(w, r, retries: retries, last: nil, done: done)
+    // 縮小を含むときは先に大きさを変えてから位置を動かす（画面端で押し戻されないように）。
+    // 拡大のときは先に位置を動かしてから大きさを変える（画面端で大きさが削られないように）
+    if let cur = currentFrame(w), cur.width > r.width || cur.height > r.height {
+        AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv)
+        AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv)
+        AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv)
+        AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv)
+    } else {
+        AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv)
+        AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv)
+        AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv)
+        AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv)
+    }
+    if wasEUI, let axApp {
+        AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    }
 }
 
 /// Finder などは反映が遅れて取りこぼすことがあるので、少し待って確かめ、ずれていればやり直す。
@@ -486,11 +512,7 @@ private func settle(_ w: AXUIElement, _ r: CGRect, retries: Int, last: CGRect?, 
             log("窓の配置：思った大きさにならない（目標 \(r.debugDescription)、実際 \(cur.debugDescription)）")
             done?(cur); return
         }
-        var p = r.origin, s = r.size
-        let pv = AXValueCreate(.cgPoint, &p)!, sv = AXValueCreate(.cgSize, &s)!
-        AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv)
-        AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv)
-        AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv)
+        applyFrame(w, r)
         settle(w, r, retries: retries - 1, last: nil, done: done)
     }
 }
