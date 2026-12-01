@@ -541,20 +541,19 @@ final class SwitchView: NSView {
         // ⌘Tab でちらつく。表示していない方（裏）に描き切ってから差し替えれば、常に完成した絵だけが出る。
         // CGImage を渡す昔のやり方は複製が作られ、1.5 倍表示では一時的に 30MB 以上増えていた
         let cs = window?.screen?.colorSpace?.cgColorSpace ?? NSScreen.main?.colorSpace?.cgColorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
-        // 表示中の面は避け、もう片方（裏）に描く
-        let front = layer.contents as AnyObject?
-        var back = surfaces.first { $0 != nil && $0! !== front && $0!.width == w && $0!.height == h } ?? nil
-        if back == nil {
-            // 使える裏がない（初回・大きさ変更）ので、表示中でない枠に新しく作る
+        // 表示中の面は避けて次の面に描く。layer.contents から取り出したものは別の包み（IOSurfaceRef の橋渡し）になることがあり、
+        // 「表示中か」を見分けられずに表示中の面へ描いてちらついた（マウスで選ぶと描き直しが続いて目立つ）。
+        // そこで、どの面を出したかを自分で覚え、3 枚を順に使う（画面側がまだ前の絵を読んでいる間も重ならない）
+        let next = (shown + 1) % surfaces.count
+        if surfaces[next] == nil || surfaces[next]!.width != w || surfaces[next]!.height != h {
             let sf = IOSurface(properties: [.width: w, .height: h, .bytesPerElement: 4,
                                             .pixelFormat: 0x42475241 /* 'BGRA' */])
             if let sf, let icc = cs.copyICCData() {
                 IOSurfaceSetValue(unsafeBitCast(sf, to: IOSurfaceRef.self), kIOSurfaceColorSpace, icc)
             }
-            if let i = surfaces.firstIndex(where: { $0 == nil || $0! !== front }) { surfaces[i] = sf }
-            else { surfaces = [sf, nil] }
-            back = sf
+            surfaces[next] = sf
         }
+        let back = surfaces[next]
         guard let sf = back else { return }
         if SwitchView.debugSize { log("一覧の絵 \(w)×\(h) = \(sf.allocationSize / 1_048_576) MB") }
         sf.lock(options: [], seed: nil)
@@ -577,10 +576,12 @@ final class SwitchView: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance { layer.borderColor = NSColor.separatorColor.cgColor }
         // 描き切った裏を表に出す（別の面なので、消える一瞬が出ない）
         layer.contents = sf
+        shown = next
     }
-    /// 一覧の絵の置き場（2 枚で交互に使う。隠したら捨てる）
-    var surfaces: [IOSurface?] = [nil, nil]
-    func dropSurface() { layer?.contents = nil; surfaces = [nil, nil] }
+    /// 一覧の絵の置き場（3 枚を順に使う。隠したら捨てる）
+    var surfaces: [IOSurface?] = [nil, nil, nil]
+    private var shown = 0
+    func dropSurface() { layer?.contents = nil; surfaces = [nil, nil, nil]; shown = 0 }
 
     /// マウスを乗せている項目（薄く強調し、ボタンを出す）
     private var hover: Int?
