@@ -94,7 +94,44 @@ final class Switcher {
     private var teardownWork: DispatchWorkItem?
     private var view = SwitchView()
 
-    private init() {}
+    /// 最後に使った時刻（窓ごと・アプリごと）。⌘Tab の一覧を「最近使った順」に並べるため（2026-12-02）。
+    /// 画面の重なり順だけで並べていたときは、窓のないアプリが全部同じ順位になり Finder がいつも同じ位置に出た。
+    /// 最小化・非表示・別のデスクトップの窓も、使った時刻で並ぶ
+    private var winUsed: [CGWindowID: TimeInterval] = [:]
+    private var appUsed: [pid_t: TimeInterval] = [:]
+
+    private init() {
+        let nc = NSWorkspace.shared.notificationCenter
+        // 前面に出たとき・裏に回ったときに、その時点の前面の窓を記録（裏に回る直前に同じアプリの中で窓を替えた分も拾える）
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didDeactivateApplicationNotification] {
+            nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] n in
+                guard let self, let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                self.stamp(app)
+                // 2 つの通知の順番は決まっていないので、今の前面のアプリを必ず一番新しくする
+                if let fa = NSWorkspace.shared.frontmostApplication, fa.processIdentifier != app.processIdentifier { self.stamp(fa) }
+            }
+        }
+        nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self?.appUsed[app.processIdentifier] = nil
+        }
+    }
+
+    /// そのアプリと、その前面の窓を「今使った」と記録する
+    private func stamp(_ app: NSRunningApplication, at t: TimeInterval = Date().timeIntervalSinceReferenceDate) {
+        guard app.processIdentifier != getpid() else { return }
+        appUsed[app.processIdentifier] = t
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax, 0.2)
+        if let w: AXUIElement = attr(ax, kAXFocusedWindowAttribute) {
+            var id: CGWindowID = 0
+            if _AXUIElementGetWindow(w, &id) == .success, id != 0 { winUsed[id] = t }
+        }
+        // 閉じた窓の番号が溜まり続けないように（古いものから捨てる）
+        if winUsed.count > 400 {
+            for (k, _) in winUsed.sorted(by: { $0.value < $1.value }).prefix(winUsed.count - 300) { winUsed[k] = nil }
+        }
+    }
 
     /// 一覧の窓は出すときに作り、閉じたら捨てる（描画用のメモリ 10MB 以上を持ち続けないため）
     private func ensurePanel() -> NSPanel {
@@ -445,14 +482,18 @@ final class Switcher {
         p.orderFrontRegardless()
     }
 
-    /// 窓の一覧：画面の前にある順（＝最近使った順に近い）→ 最小化・非表示 → 窓のないアプリ
+    /// 窓の一覧：最近使った順（RedGreen が見ていた間に使った窓・アプリ）→ まだ使っていない窓は画面の前にある順
+    /// → 最小化・非表示 → 窓のないアプリ
     private func collect() -> [SwitchItem] {
+        // 今の前面の窓を一番新しく（同じアプリの中で窓を替えた分は通知が来ないので、ここで拾う）
+        if let fa = NSWorkspace.shared.frontmostApplication { stamp(fa) }
         let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         let order = info.filter { ($0[kCGWindowLayer as String] as? Int) == 0 }
             .compactMap { $0[kCGWindowNumber as String] as? CGWindowID }
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let skip = Switcher.excluded()
-        var ranked: [(SwitchItem, Int)] = []
+        // 並べる鍵：(0, -使った時刻) が先、使った記録がなければ (1, 画面の重なり順など)
+        var ranked: [(SwitchItem, (Int, Double))] = []
         for app in NSWorkspace.shared.runningApplications
         where app.activationPolicy == .regular && app.processIdentifier != getpid() && !app.isTerminated
             && !Prefs.matches(app, skip) {
@@ -466,12 +507,14 @@ final class Switcher {
                 _ = _AXUIElementGetWindow(w, &id)
                 let minimized = (attr(w, kAXMinimizedAttribute) as Bool?) == true
                 let title: String = attr(w, kAXTitleAttribute) ?? ""
-                let rank = order.firstIndex(of: id) ?? (10_000 + (minimized ? 1 : 0) + (app.isHidden ? 2 : 0))
+                let z = order.firstIndex(of: id) ?? (10_000 + (minimized ? 1 : 0) + (app.isHidden ? 2 : 0))
+                let rank = winUsed[id].map { (0, -$0) } ?? (1, Double(z))
                 ranked.append((SwitchItem(app: app, window: w, title: title, minimized: minimized, hidden: app.isHidden), rank))
             }
             if !any {
-                ranked.append((SwitchItem(app: app, window: nil, title: "", minimized: false, hidden: app.isHidden),
-                               app.processIdentifier == front ? -1 : 20_000))
+                let rank = appUsed[app.processIdentifier].map { (0, -$0) }
+                    ?? (app.processIdentifier == front ? (0, -Double.greatestFiniteMagnitude) : (1, 20_000))
+                ranked.append((SwitchItem(app: app, window: nil, title: "", minimized: false, hidden: app.isHidden), rank))
             }
         }
         return ranked.sorted { $0.1 < $1.1 }.map { $0.0 }
