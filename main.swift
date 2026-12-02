@@ -596,6 +596,26 @@ func greenReleased(_ g: (win: AXUIElement, loc: CGPoint, time: Date), at up: CGP
     place(g.win, .fill)
 }
 
+/// タイトルバーのダブルクリック（2 回目の押し下げ）なら、その窓。緑ボタンと同じ「画面いっぱい」にする（2026-12-02）。
+/// macOS 標準の「拡大／縮小」は Excel などが自分で大きさを決め、左にある Dock に重なる。
+/// システム設定の「タイトルバーをダブルクリックして」が「拡大／縮小」（既定）のときだけ。⌥ を押していれば標準の動き。
+/// タイトルバーは窓の上 34px（Excel の題名の帯。その下のリボンのタブはボタンなので対象外）。ボタン・入力欄の上は対象外
+func titleBarDoubleClick(_ event: CGEvent, element e: AXUIElement, at loc: CGPoint) -> AXUIElement? {
+    guard Prefs.green, !event.flags.contains(.maskAlternate),
+          event.getIntegerValueField(.mouseEventClickState) == 2 else { return nil }
+    let action = UserDefaults(suiteName: UserDefaults.globalDomain)?.string(forKey: "AppleActionOnDoubleClick") ?? "Maximize"
+    guard action == "Maximize" else { return nil }
+    let role: String = attr(e, kAXRoleAttribute) ?? ""
+    guard [kAXWindowRole, kAXGroupRole, kAXStaticTextRole, kAXToolbarRole].contains(role) else { return nil }
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(e, &pid) == .success, pid != getpid() else { return nil }
+    let win: AXUIElement? = role == kAXWindowRole ? e : attr(e, kAXWindowAttribute)
+    guard let win, (attr(win, kAXSubroleAttribute) as String?) == kAXStandardWindowSubrole,
+          (attr(win, "AXFullScreen") as Bool?) != true,
+          let f = currentFrame(win), loc.y >= f.minY, loc.y < f.minY + 34, loc.x >= f.minX, loc.x <= f.maxX else { return nil }
+    return win
+}
+
 /// 赤ボタン：すぐ離せば今までどおり（閉じて、最後の窓ならアプリも終了）。長押しで「窓だけ閉じる／アプリを終了」
 var redDown: (button: AXUIElement, pid: pid_t, time: Date)?
 
@@ -853,6 +873,11 @@ let tapBody: CGEventTapCallBack = { _, type, event, _ in
             return nil
         }
         // 窓が無いアプリ・未起動のアプリはメニューを出さず、Dock に任せて窓を開く／起動する
+    }
+    if let win = titleBarDoubleClick(event, element: e, at: loc) {
+        swallowUp = true                                  // アプリには渡さない（Excel は自分で広げると左の Dock に重なる）
+        DispatchQueue.main.async { place(win, .fill) }
+        return nil
     }
     guard (attr(e, kAXRoleAttribute) as String?) == kAXButtonRole,
           let sub: String = attr(e, kAXSubroleAttribute) else {
