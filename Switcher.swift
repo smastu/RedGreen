@@ -83,7 +83,13 @@ final class Switcher {
             .filter { !$0.isEmpty && !$0.hasPrefix("#") })
     }
 
-    private(set) var active = false
+    private(set) var active = false {
+        // セキュア入力の間は矢印・Esc もイベントタップに届かないので、一覧を出している間だけショートカットキーとして受ける（2026-12-07）
+        didSet {
+            guard active != oldValue else { return }
+            if active, !hotKeyRefs.isEmpty { registerNavHotKeys() } else if !active { unregisterNavHotKeys() }
+        }
+    }
     private var all: [SwitchItem] = []          // 集めた全部
     var items: [SwitchItem] = []                // 絞り込んだあと（表示しているもの）
     var index = 0
@@ -238,19 +244,50 @@ final class Switcher {
     private func unregisterHotKeys() {
         hotKeyRefs.forEach { UnregisterEventHotKey($0) }
         hotKeyRefs.removeAll()
+        unregisterNavHotKeys()
     }
 
-    /// 1: ⌘Tab 2: ⇧⌘Tab 3: ⌘` 4: ⇧⌘`
+    /// 一覧を出している間だけ：⌘↑ ⌘↓ ⌘← ⌘→（5〜8）と ⌘Esc（9）。⌘ を押したままなので ⌘ 付きで登録する。
+    /// 閉じたらすぐ外す（ほかのアプリの ⌘← などを邪魔しない）
+    private var navHotKeyRefs: [EventHotKeyRef] = []
+    private func registerNavHotKeys() {
+        guard navHotKeyRefs.isEmpty else { return }
+        let sig = OSType(0x52_47_53_57)   // 'RGSW'
+        let keys: [(UInt32, Int)] = [(5, kVK_UpArrow), (6, kVK_DownArrow), (7, kVK_LeftArrow), (8, kVK_RightArrow), (9, kVK_Escape)]
+        for (id, key) in keys {
+            var ref: EventHotKeyRef?
+            if RegisterEventHotKey(UInt32(key), UInt32(cmdKey), EventHotKeyID(signature: sig, id: id), GetApplicationEventTarget(), 0, &ref) == noErr,
+               let ref { navHotKeyRefs.append(ref) }
+        }
+    }
+    private func unregisterNavHotKeys() {
+        navHotKeyRefs.forEach { UnregisterEventHotKey($0) }
+        navHotKeyRefs.removeAll()
+    }
+
+    /// 1: ⌘Tab 2: ⇧⌘Tab 3: ⌘` 4: ⇧⌘` 5〜8: ⌘↑↓←→ 9: ⌘Esc（5〜9 は一覧を出している間だけ）
     fileprivate func hotKeyPressed(_ id: UInt32) {
+        if id >= 5 {
+            guard active else { return }
+            if id == 9 { repeatTimer?.invalidate(); repeatTimer = nil; cancel(); return }
+            let step = [5: -1, 6: 1, 7: -view.columnStep, 8: view.columnStep][Int(id)] ?? 0
+            move(step)
+            startRepeat { [weak self] in self?.move(step) }
+            return
+        }
         let back = id == 2 || id == 4
         if active { move(back ? -1 : 1) } else { begin(backward: back, sameApp: id >= 3) }
+        startRepeat { [weak self] in self?.move(back ? -1 : 1) }
+    }
+
+    private func startRepeat(_ step: @escaping () -> Void) {
         // ショートカットキーは押し続けても 1 回しか届かないので、キーリピートを自前で作る（システムの「リピート開始までの時間」「速度」に合わせる）
         repeatTimer?.invalidate()
         repeatTimer = Timer.scheduledTimer(withTimeInterval: NSEvent.keyRepeatDelay, repeats: false) { [weak self] _ in
             guard let self, self.active else { return }
             self.repeatTimer = Timer.scheduledTimer(withTimeInterval: max(0.03, NSEvent.keyRepeatInterval), repeats: true) { [weak self] t in
                 guard let self, self.active else { t.invalidate(); return }
-                self.move(back ? -1 : 1)
+                step()
             }
         }
     }
